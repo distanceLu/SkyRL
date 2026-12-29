@@ -126,3 +126,5 @@ tx/tinker/alembic/__pycache__/
 *.db-wal
 *.db-shm
 
+# Local SWE-Gym assets, private runtime state and logs
+/.swe/

@@ -3,10 +3,17 @@ set -euo pipefail
 umask 077
 export LD_PRELOAD="/mnt/data/lcx4/miniforge3/lib/libstdc++.so.6${LD_PRELOAD:+:$LD_PRELOAD}"
 cd "$(dirname "$0")/../../.."
-export CUDA_VISIBLE_DEVICES=0,1,2,3 RAY_ADDRESS=local
+# Restrict both the startup gate and utilization logging to the assigned quartet.
+gpu_ids="${SWE_GPU_IDS:-0,1,2,3}"
+if [[ ! $gpu_ids =~ ^[0-9]+(,[0-9]+){3}$ ]] || [[ $(tr ',' '\n' <<< "$gpu_ids" | sort -nu | wc -l) -ne 4 ]]; then
+    echo 'SWE_GPU_IDS must contain four distinct GPU indices' >&2
+    exit 2
+fi
+export CUDA_VISIBLE_DEVICES="$gpu_ids" RAY_ADDRESS=local
+if [[ ${CHECK_ONLY:-0} == 1 ]]; then export CUDA_VISIBLE_DEVICES=""; fi
 export RAY_ENABLE_UV_RUN_RUNTIME_ENV=0
 export PATH="/mnt/data/lcx4/miniforge3/envs/why_vllm2/bin:$PATH"
-export UV_CACHE_DIR="$PWD/.swe/uv-cache"
+export UV_CACHE_DIR="${SWE_TRAIN_CACHE:-$PWD/.swe/uv-cache}"
 export MODEL="${MODEL:-$PWD/.swe/model}" LEGACY_ROOT="$PWD/.swe/legacy"
 export SWE_RUN="$PWD/.swe/runs/${RUN_NAME:-qwen3-8b-think-b4-g8-e128-tp2}"
 mkdir -p "$SWE_RUN"
@@ -16,9 +23,9 @@ git rev-parse HEAD
 if [[ ${CHECK_ONLY:-0} != 1 ]]; then
     if [[ -z ${SANDBOX_REMOTE_RUNTIME_API_URL:-} && -s .swe/runtime.env ]]; then source .swe/runtime.env; fi
     blocked=0
-    if ! nvidia-smi -i 0,1,2,3 --query-gpu=index,name,memory.used --format=csv,noheader,nounits |
+    if ! nvidia-smi -i "$gpu_ids" --query-gpu=index,name,memory.used --format=csv,noheader,nounits |
         awk -F, '{print; if ($3+0 > 1024) busy=1} END{exit (busy || NR != 4)}'; then
-        echo 'GPUs 0-3 unavailable or occupied'; blocked=1
+        echo "GPUs $gpu_ids unavailable or occupied"; blocked=1
     fi
     if [[ -z ${SANDBOX_REMOTE_RUNTIME_API_URL:-} || -z ${ALLHANDS_API_KEY:-} ]]; then
         echo 'Missing OpenHands Runtime URL/key'; blocked=1
@@ -36,7 +43,7 @@ if [[ ${CHECK_ONLY:-0} != 1 ]]; then
     fi
 fi
 if [[ ${CHECK_ONLY:-0} != 1 ]]; then
-    nvidia-smi -i 0,1,2,3 --query-gpu=timestamp,index,utilization.gpu,memory.used,power.draw --format=csv,noheader,nounits -l 2 >>"$SWE_RUN/gpu.csv" &
+    nvidia-smi -i "$gpu_ids" --query-gpu=timestamp,index,utilization.gpu,memory.used,power.draw --format=csv,noheader,nounits -l 2 >>"$SWE_RUN/gpu.csv" &
     monitor=$!
     if [[ -S .swe/run/docker.sock && -x .swe/docker-bin/docker ]]; then
         setsid "$AGENT_PYTHON" -u examples/train/swe_openhands/sandbox_gc.py --apply --parent "$$" </dev/null >>"$SWE_RUN/cleanup.log" 2>&1 &

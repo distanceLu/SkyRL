@@ -4,7 +4,7 @@ Run from the SkyRL root on this machine. All generated files, downloads and logs
 
 1. `bash examples/train/swe_openhands/prepare.sh` prepares the two locked environments and validates the trainer configuration. Repeat to resume incomplete downloads.
 2. `bash examples/train/swe_openhands/runtime.sh` starts the loopback runtime in a separate terminal. This needs a working rootless Docker installation with subordinate UID/GID mappings. An existing runtime can instead supply `SANDBOX_REMOTE_RUNTIME_API_URL` and `ALLHANDS_API_KEY` through the environment. Never commit the key.
-3. `bash examples/train/swe_openhands/run.sh` uses only GPUs 0–3 and resumes the latest checkpoint in `.swe/runs/qwen3-8b-async-b4-e128/ckpts`. The startup check refuses occupied devices. Set a different RUN_NAME for a new experiment. CHECK_ONLY=1 validates configuration without launching Ray.
+3. `bash examples/train/swe_openhands/run.sh` uses GPUs 0–3 by default (override with `SWE_GPU_IDS`) and resumes the latest checkpoint in `.swe/runs/qwen3-8b-async-b4-e128/ckpts`. The startup check refuses occupied devices. Set a different RUN_NAME for a new experiment. CHECK_ONLY=1 validates configuration without launching Ray.
 
 The primary series is the mean binary reward over newly completed episodes. Use `swe/episode_reward_mean` for training batches. Each record in episodes.jsonl includes completion time, number of generated tokens, turns, duration and verifier diagnostics. The trajectory log is named after the record ID. train.log includes trainer throughput, policy entropy and async staleness. The validation set is retained for offline analysis. Online evaluation is disabled.
 
@@ -59,3 +59,50 @@ No patch, a non-applying patch and a valid negative report still score zero. A l
 From the SkyRL root run `bash examples/train/swe_openhands/tensorboard.sh`. It listens on loopback port 16067. Override TB_PORT for a different port. Training automatically mirrors numeric metrics to .swe/tensorboard/<run>/<launch> every five seconds and retains console and raw JSONL logs.
 
 Each launch reads the run history from the beginning. Use a new RUN_NAME for fresh weights. The updates view uses optimizer steps, groups tracks selection progress, and seconds tracks GPU samples and infrastructure failures. The episodes and generated_tokens views report identical unfiltered valid-group rewards on two axes. Choose Wall in TensorBoard for clock time. Rolling metrics cover the last 128 completed valid episodes in group delivery order. Generated token counts exclude abandoned invalid groups. Cumulative rollout rates use elapsed time since GPU monitoring began, including image preparation and any resume downtime. Training rates use actual unpadded attention and loss tokens divided by training or full step time. Online evaluation remains disabled.
+
+## Offline checks against shared r13 assets
+
+Use one Git checkout per developer. Pin the commit and set a distinct RUN_NAME
+for each run. On the shared host, point SWE_SHARED_ROOT at the read-only
+directory containing data, model, router and the primed uv-cache. Keep the
+checkout on a writable data disk. Do not use the download-oriented prepare.sh
+on a shared setup.
+
+```bash
+export SWE_SHARED_ROOT=/path/to/read-only/.swe
+export SWE_GPU_IDS=4,5,6,7
+bash examples/train/swe_openhands/check_shared.sh
+```
+
+This CPU-only command uses the checkout's own SkyRL and skyrl-gym, the
+frozen FSDP lock, local UV build directories and linked dependency files.
+It reads both Parquet splits, checks instance IDs, inspects all five model
+shards, samples tensor values and exercises the Qwen3 thinking template.
+It runs the existing configuration validator with one TP=2 engine and
+max_num_seqs set to 16 and 32. It starts no Ray cluster, Docker or GPU job.
+The validated configs and commit ID are saved under .swe/validation/.
+The directory and logs are excluded from Git.
+
+A live comparison also needs an isolated OpenHands agent environment and an
+authorized Runtime. Keep Runtime credentials outside Git. Use four assigned
+idle cards. The same SWE_GPU_IDS controls CUDA visibility, occupancy checks
+and GPU logging. Omitting it retains the original GPU 0–3 setting. For a
+host using the linked training cache, set SWE_TRAIN_CACHE to
+`$PWD/.swe/locked-cache`, UV_LINK_MODE to symlink and UV_OFFLINE to 1.
+Use new run names, disable resume for a fresh comparison and keep everything
+except the sequence cap fixed. For a short run the following launch shape
+takes three updates and saves its final state.
+
+```bash
+export SWE_TRAIN_CACHE="$PWD/.swe/locked-cache"
+export UV_LINK_MODE=symlink UV_OFFLINE=1
+n=16  # repeat separately with n=32 on the same initial weights
+RUN_NAME="swe-cap-${n}-$(date +%Y%m%d-%H%M%S)" bash examples/train/swe_openhands/run.sh \
+    trainer.resume_mode=none trainer.max_training_steps=3 \
+    "generator.inference_engine.max_num_seqs=$n"
+```
+
+Compare time to the fourth mixed group and total wall time per update,
+including initialization, training, weight publication and any checkpoint.
+A three-step run covers only part of the ten-update warmup and cannot
+establish final task quality.

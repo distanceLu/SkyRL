@@ -3,6 +3,10 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")/../../.."
+if [[ -L .swe/model || -L .swe/data || -L .swe/router ]]; then
+    echo "Shared assets detected. Use check_shared.sh to validate the read-only setup." >&2
+    exit 2
+fi
 export PATH="/mnt/data/lcx4/miniforge3/envs/why_vllm2/bin:$PATH"
 export UV_CACHE_DIR=$PWD/.swe/uv-cache UV_HTTP_TIMEOUT=600
 export LD_PRELOAD="/mnt/data/lcx4/miniforge3/lib/libstdc++.so.6${LD_PRELOAD:+:$LD_PRELOAD}"
