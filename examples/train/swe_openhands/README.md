@@ -1,0 +1,61 @@
+# SWE-Gym on SkyRL 2215194
+
+Run from the SkyRL root on this machine. All generated files, downloads and logs stay under `.swe/` except the uv-managed Python installation and normal tool caches.
+
+1. `bash examples/train/swe_openhands/prepare.sh` prepares the two locked environments and validates the trainer configuration. Repeat to resume incomplete downloads.
+2. `bash examples/train/swe_openhands/runtime.sh` starts the loopback runtime in a separate terminal. This needs a working rootless Docker installation with subordinate UID/GID mappings. An existing runtime can instead supply `SANDBOX_REMOTE_RUNTIME_API_URL` and `ALLHANDS_API_KEY` through the environment. Never commit the key.
+3. `bash examples/train/swe_openhands/run.sh` uses only GPUs 0–3 and resumes the latest checkpoint in `.swe/runs/qwen3-8b-async-b4-e128/ckpts`. The startup check refuses occupied devices. Set a different RUN_NAME for a new experiment. CHECK_ONLY=1 validates configuration without launching Ray.
+
+The primary series is the mean binary reward over newly completed episodes. Use `swe/episode_reward_mean` for training batches. Each record in episodes.jsonl includes completion time, number of generated tokens, turns, duration and verifier diagnostics. The trajectory log is named after the record ID. train.log includes trainer throughput, policy entropy and async staleness. The validation set is retained for offline analysis. Online evaluation is disabled.
+
+The 32 async generation workers schedule GRPO groups of eight. EPISODES (128) limits concurrent agent processes across groups. Each turn retains the exact prompt tokens, response tokens and behavior logprobs. The bridge emits one sequence and one terminal reward per episode. GRPO trains on the masked assistant tokens. A fresh CPU subprocess isolates v0 OpenHands per episode. Startup overhead counts towards end-to-end time.
+
+Two GPUs train the policy and two GPUs serve vLLM. Both KL paths are disabled, so no reference worker is created. Async Dual-Clip PPO uses the recorded rollout probabilities and no geometric sequence mask. The 8192-token microbatch budget is per GPU. A longer individual sequence is processed alone without truncation. The first 10 updates (out of at most 500) warm up to 1e-6. The cosine schedule then targets zero at the nominal horizon. The five-hour timer uses elapsed monotonic training time, restarts on resume and saves at the next completed update. Upstream final and forced saves remain enabled. Retention is one checkpoint. Treat the v0 numbers as external references for this modified fully async baseline.
+
+Each update consumes four mixed-reward GRPO groups of eight episodes. The producer releases capacity immediately for a uniform group before enqueueing. It keeps scalar counts for metrics. The staleness budget is 24 updates (100 groups including current work). Completion of an episode frees its slot immediately. A group still needs all eight trajectories before the trainer can consume it. An empty patch earns zero without starting a verifier.
+
+The CPU builder previews the first epoch with a separate seeded multi-worker loader and looks ahead by 24 tasks. Actual requests take priority over queued predictions. Up to eight different images can build concurrently. A per-task file lock and Docker cache lookup guard builds. Every group waits for image readiness before taking episode slots. Per-launch image state lives in images.XXXXXXXX. See images.log for preparation errors and gpu.csv for two-second samples of time, GPU index, utilization percent, memory MiB and watts. For throughput count generated tokens from completed episodes once per episode and report the measurement interval. Trainer token rates can include repeated context.
+
+Before the first model response, an unexpected agent exit triggers up to four retries with exponential backoff. Retries use fresh sandbox sessions and separate logs. A failed sandbox after startup retries, a lost episode, or an unavailable verifier invalidates its whole group. Errors in model generation or data alignment still propagate.
+
+## Batch metrics
+
+The bridge directly assembles one row per episode before token-balanced DP partitioning. Both step-wise output and post-hoc merging are disabled. Check the observed reduction in `$SWE_RUN/batches.jsonl`. The file contains cumulative snapshots for each unique `batch_id` at preparation, policy forward completion, and batch completion or failure. Use the last line for each ID and filter for `event == "completed"` when computing throughput. A failed step can share its step number with a later retry. An abrupt process kill can leave just an intermediate snapshot.
+
+- `sequences_before_merge` counts model calls. `sequences_after_merge` counts real episode rows before DP padding.
+- `tokens_before_merge` counts original prompts and actions. `train_tokens` counts the post-merge attention mask, including context and observations, excluding padding, once per real sequence. `loss_tokens` counts the collated loss mask before any policy-dependent clipping or weighting. `max_sequence_tokens` is the longest unpadded sequence.
+- `elapsed_s` measures time since the batch began waiting for groups. `timings_s` includes SkyRL's timers for buffer wait, conversion, logprobs, advantages, policy training, sync and optional checkpointing. Separate driver timers measure `policy_forward`, `policy_forward_backward` and `policy_optimizer`. These nest inside the parent timers. Do not sum parent and child durations. An absent phase has not completed or was skipped. Buffer wait can overlap rollout work for other batches.
+
+See [algorithm changes](ALGORITHM_CHANGES.md) for terminal group filtering, reference removal and rollout accounting.
+
+## r6 on this host
+
+Check `systemctl --user status skyrl-swe-runtime skyrl-swe-train-r6` before
+starting another job. Logs are in `.swe/runs/qwen3-8b-async-b4-e64-r6/`.
+The actual start commands from the repository root are shown below. Wait
+for the loopback runtime to serve requests before starting the trainer.
+
+```bash
+systemd-run --user --collect --property=WorkingDirectory=/mnt/data/lcx/SkyRL --property=RuntimeMaxSec=infinity --property=TimeoutStopSec=180 --setenv=PATH=/mnt/data/lcx4/miniforge3/envs/why_vllm2/bin:/mnt/data/lcx4/miniforge3/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/sbin:/usr/bin:/bin --unit=skyrl-swe-runtime /bin/bash examples/train/swe_openhands/runtime.sh
+systemd-run --user --collect --property=WorkingDirectory=/mnt/data/lcx/SkyRL --property=RuntimeMaxSec=infinity --property=TimeoutStopSec=180 --setenv=PATH=/mnt/data/lcx4/miniforge3/envs/why_vllm2/bin:/mnt/data/lcx4/miniforge3/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/sbin:/usr/bin:/bin --unit=skyrl-swe-train-r6 --property=LimitNOFILE=65536 --setenv=RUN_NAME=qwen3-8b-async-b4-e64-r6 /bin/bash examples/train/swe_openhands/run.sh
+```
+
+## Infrastructure failures
+
+An image has one initial attempt and three retries after 5, 15 and 45 seconds. A known remote job is polled by ID until terminal or missing. A final failure leaves a per-launch .error marker. Subsequent requests in that launch skip the task. A fresh launch allows another attempt. See image_failures.jsonl for individual attempts, infra_failures.jsonl for skipped groups and images.log for job IDs.
+
+The fully async producer rejects the group before enqueue, releases its staleness slot, marks the UID filtered for this epoch and requests the next prompt. This requires sample_full_batch. Pending images do not take an episode semaphore slot. Active episode count is bounded by 64 and can fall below that during image waits, backpressure or epoch drain. Only complete groups enter episodes.jsonl and reward metrics. Use the per-episode time field for completion order. The token total there excludes work abandoned in invalid groups.
+
+No patch, a non-applying patch and a valid negative report still score zero. A loop or iteration limit alone is a normal agent outcome. A verifier timeout or missing report is unscored. Environment failures and reward-based zero-variance filtering are counted separately.
+
+## Launch options for the revised SWE adapter
+
+- Ray starts while the builder runs in the background. SWE_PREBUILD=1 queues the full dataset for background preparation. SWE_PREBUILD=0 (default) looks ahead 24 tasks. Actual requests have priority in both modes. Cold builds can still delay individual rollouts.
+- REPETITION_PENALTY sets both the SkyRL sampling field and the vLLM additional argument, default 1.0. CHECK_ONLY=1 prints the effective vLLM value. Set the same value for any paired comparison.
+- A newly started driver passes SWE_EPISODE_V2=1 to its children. This selects compact empty thinking blocks for follow-up turns, fixes busy-shell interruption at patch collection, and retries verifier startup up to twice on the missing runtime ID cleanup error. Existing drivers retain their original behavior.
+
+## TensorBoard
+
+From the SkyRL root run `bash examples/train/swe_openhands/tensorboard.sh`. It listens on loopback port 16067. Override TB_PORT for a different port. Training automatically mirrors numeric metrics to .swe/tensorboard/<run>/<launch> every five seconds and retains console and raw JSONL logs.
+
+Each launch reads the run history from the beginning. Use a new RUN_NAME for fresh weights. The updates view uses optimizer steps, groups tracks selection progress, and seconds tracks GPU samples and infrastructure failures. The episodes and generated_tokens views report identical unfiltered valid-group rewards on two axes. Choose Wall in TensorBoard for clock time. Rolling metrics cover the last 128 completed valid episodes in group delivery order. Generated token counts exclude abandoned invalid groups. Cumulative rollout rates use elapsed time since GPU monitoring began, including image preparation and any resume downtime. Training rates use actual unpadded attention and loss tokens divided by training or full step time. Online evaluation remains disabled.
