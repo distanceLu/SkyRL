@@ -10,6 +10,7 @@ from skyrl.train.entrypoints.main_base import BasePPOExp, validate_cfg
 from skyrl.train.fully_async_trainer import FullyAsyncRayPPOTrainer
 from skyrl.train.utils import initialize_ray
 from .batch_metrics import BatchMetricsMixin
+from .borrow_mixin import BorrowMixin
 from .bridge import OpenHandsGenerator, SaveTimer
 from .ppo_clip import LOSS_NAME, rollout_dual_clip
 from skyrl.backends.skyrl_train.utils.ppo_utils import PolicyLossRegistry
@@ -18,7 +19,7 @@ from skyrl.backends.skyrl_train.utils.off_policy_correction_utils import off_pol
 PolicyLossRegistry.register(LOSS_NAME, rollout_dual_clip)
 
 
-class TimedTrainer(BatchMetricsMixin, FullyAsyncRayPPOTrainer):
+class TimedTrainer(BorrowMixin, BatchMetricsMixin, FullyAsyncRayPPOTrainer):
     def _skip_policy_forward(self, training_input):
         algo = self.cfg.trainer.algorithm
         if algo.policy_loss_type != LOSS_NAME:
@@ -98,6 +99,10 @@ def launch(cfg):
 if __name__ == "__main__":
     cfg = SkyRLTrainConfig.from_cli_overrides(sys.argv[1:])
     validate_cfg(cfg)
+    if os.environ.get("SWE_BORROW") == "1":
+        from .replica import validate
+
+        validate(cfg)
     gen = cfg.generator
     ie = gen.inference_engine
     if (ie.router_init_kwargs or {}).get("policy") == "power_of_two" and ie.num_engines * ie.data_parallel_size < 2:

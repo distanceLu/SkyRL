@@ -198,3 +198,52 @@ rewards. Read episodes.jsonl and batches.jsonl to identify which complete
 groups actually entered the loss. Compare group readiness and wall times
 alongside request throughput. Changing the concurrency limit can change the
 sampled outputs and completion order.
+
+## Borrow the waiting policy pair
+
+The optional SWE_BORROW=1 run uses the same four GPU IDs as the fixed-panel
+benchmark. It requires a fresh model and two training GPUs, a primary TP2
+vLLM engine with max_num_seqs=32, and a private, unused RUN_NAME.
+Use the checkout's read-only asset setup, launcher and Runtime described above.
+Check that only the job owns the allocated devices. The launcher refuses
+occupied GPUs and the replica verifies the device pair after the primary starts.
+
+```bash
+export SWE_GPU_IDS=4,5,6,7
+export SWE_TRAIN_CACHE="$PWD/.swe/locked-cache"
+export SWE_PANEL="$PWD/.swe/runs/261230-multi/refill/tasks.txt"
+export SWE_BORROW=1 SWE_BORROW_KV_GIB=40
+export RUN_NAME="borrow-$(date +%Y%m%d-%H%M%S)"
+bash examples/train/swe_openhands/run.sh \
+  generator.inference_engine.max_num_seqs=32 trainer.fully_async.num_parallel_generation_workers=12 \
+  trainer.epochs=2 trainer.max_training_steps=1 trainer.ckpt_interval=-1 \
+  trainer.resume_mode=none trainer.hf_export_dtype=bfloat16 trainer.seed=42 \
+  trainer.policy.optimizer_config.num_warmup_steps=0 trainer.policy.optimizer_config.scheduler=constant_with_warmup
+```
+
+Set SWE_BORROW=0 with a different run name for the control. Both use the same
+training loss and group acceptance rules. A second TP2 service loads the same
+model on the training pair while the FSDP workers initialize. It uses a private
+Unix socket inside the run directory. Do not expose the development APIs on
+a network interface. It is prepared in parallel with the first collection,
+checks a fixed greedy response against the primary and sleeps at level 1.
+Pending primary RPCs continue while it prepares. The next turn after 32
+concurrent primary RPCs triggers a wake. Admission stops when the third
+mixed group is received. Already issued turns finish on the same replica.
+The policy cannot train until all borrowed calls have drained and the
+replica has confirmed sleep. Generation input IDs, response IDs and
+processed log probabilities use the original SkyRL generation client.
+
+The second inference seed is offset by 10,000 to avoid duplicate random
+streams on equal prompts. Expect trajectory lengths and accepted tasks to
+vary. loan.jsonl records startup, probes, routing hashes, engine load,
+draining, device memory, the optimizer barrier and publication. Each
+response digest can be paired with turns.jsonl. Count all startup and
+inter-epoch time separately from the native step timer.
+
+For a two-step diagnostic set trainer.max_training_steps=2. Between steps
+the primary uses the original NCCL publication. The auxiliary service
+reloads a temporary BF16 snapshot exported under the private run directory,
+sleeps again and must pass the next version check. The export and reload
+are charged to the run. The final publication does not need a replica reload.
+Do not use this experiment for resumed training.
