@@ -160,3 +160,41 @@ by id. Request round trips include queueing and generation. Gaps between
 requests can include tool execution, serialization and agent work. The scheduled
 step is the version at dispatch and cannot identify every generation's weights.
 The single-case run enables this tracing automatically.
+
+## Compare vLLM sequence limits on a bounded task panel
+
+Prepare a UTF-8 file with one training instance ID per line. For each ID, the
+same directory must contain a verified local receipt named ID.image.json in
+the single-case format. All receipts are checked against Docker before Ray
+starts. No image builder runs in panel mode. Never set SWE_SMOKE_CASE and
+SWE_PANEL together. Supply a separate RUN_NAME and the assigned GPU set.
+The sample below assumes a prepared read-only training cache.
+
+```bash
+export SWE_GPU_IDS=4,5,6,7
+export SWE_PANEL="$PWD/.swe/runs/261230-multi/tasks.txt"
+export SWE_TRAIN_CACHE="$PWD/.swe/locked-cache"
+cap=16
+export RUN_NAME="panel-$cap-$(date +%Y%m%d-%H%M%S)"
+bash examples/train/swe_openhands/run.sh \
+    generator.inference_engine.max_num_seqs="$cap" \
+    trainer.fully_async.num_parallel_generation_workers=12 \
+    trainer.epochs=2 trainer.max_training_steps=1 trainer.ckpt_interval=-1 \
+    trainer.policy.optimizer_config.num_warmup_steps=0 \
+    trainer.policy.optimizer_config.scheduler=constant_with_warmup
+```
+
+For a matched run, change only cap to 32 and use a fresh run name. The panel
+is selected in memory before shuffling and the reference fix is blanked.
+Keep four mixed groups of eight samples per step. Two epochs allow another
+attempt if the first pass produces too few groups. This short timing test
+disables checkpoints and uses a constant learning rate from the first step.
+
+Check panel.json for task order and image identities. Use stages.jsonl to join
+turns to attempts and groups via id and group_id even when a group is never
+delivered. A terminal event means the child exited and produced a score.
+Cancellation, timeout and infrastructure errors do not represent negative
+rewards. Read episodes.jsonl and batches.jsonl to identify which complete
+groups actually entered the loss. Compare group readiness and wall times
+alongside request throughput. Changing the concurrency limit can change the
+sampled outputs and completion order.

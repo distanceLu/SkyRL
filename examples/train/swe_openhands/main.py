@@ -45,6 +45,17 @@ class TimedTrainer(BatchMetricsMixin, FullyAsyncRayPPOTrainer):
 class Experiment(BasePPOExp):
     def get_train_dataset(self):
         dataset = super().get_train_dataset()
+        if os.environ.get("SWE_PANEL"):
+            from .panel import load_panel, select_panel
+            import json
+            from pathlib import Path
+
+            ids = load_panel(os.environ["SWE_PANEL"])
+            manifest = json.loads((Path(os.environ["SWE_RUN"]) / "panel.json").read_bytes())
+            if ids != manifest["tasks"] or len(ids) < self.cfg.trainer.train_batch_size:
+                raise ValueError("Image receipts do not cover this training panel")
+            print("SWE panel tasks", len(ids), "manifest", manifest["source_sha256"], flush=True)
+            return select_panel(dataset, ids)
         instance_id = os.environ.get("SWE_SMOKE_CASE")
         if instance_id:
             from .single_case import select_instance

@@ -89,21 +89,29 @@ class OpenHandsGenerator:
         self.directory = Path(os.environ["SWE_RUN"])
         self.directory.mkdir(parents=True, exist_ok=True)
 
-    async def episode(self, instance, params, version, image):
+    async def episode(self, instance, params, version, image, trace=None):
         for attempt in range(5):
             try:
-                return await self._episode(instance, params, version, image)
+                return await self._episode(instance, params, version, image, trace)
             except SandboxStartError as exc:
                 if attempt == 4:
                     raise
                 print(f"{exc} Retrying sandbox startup ({attempt + 1}/4)", flush=True)
                 await asyncio.sleep(2**attempt)
 
-    async def _episode(self, instance, params, version, image):
+    async def _episode(self, instance, params, version, image, trace=None):
         async with self.slots:
             start = time.monotonic()
             sid = uuid.uuid4().hex
             turns = []
+
+            def stage(name, result=None):
+                if trace is not None:
+                    from .panel import trace_stage
+
+                    trace_stage(self.directory, name, sid, trace[0], instance["instance_id"], trace[1], version, result)
+
+            stage("created")
             with (self.directory / f"{sid}.log").open("w") as log:
                 env = {
                     k: os.environ[k]
@@ -167,6 +175,7 @@ class OpenHandsGenerator:
                                     turns=len(turns),
                                     id=sid,
                                 )
+                                stage("terminal", packet)
                                 return turns, packet, elapsed
                             prompt = packet["prompt"]
                             requested = time.time()
@@ -204,7 +213,14 @@ class OpenHandsGenerator:
                         if not turns:
                             raise SandboxStartError(f"OpenHands failed before generation. See {sid}.log")
                         raise InfrastructureError(f"OpenHands exited before verification. See {sid}.log")
+                except asyncio.CancelledError:
+                    stage("cancelled")
+                    raise
+                except InfrastructureError:
+                    stage("infrastructure")
+                    raise
                 except TimeoutError as exc:
+                    stage("timeout")
                     if not deadline.expired():
                         raise
                     raise InfrastructureError(f"Episode timed out. See {sid}.log") from exc
@@ -229,12 +245,22 @@ class OpenHandsGenerator:
         uid = input_batch["env_extras"][0]["instance"]["instance_id"]
         step = input_batch["batch_metadata"].global_step
         failures = []
+        group_id = uuid.uuid4().hex
+        panel = bool(os.environ.get("SWE_PANEL"))
         try:
             image = await request_image(uid)
             async with asyncio.TaskGroup() as group:
                 jobs = [
-                    group.create_task(self.episode(extra["instance"], input_batch["sampling_params"], step, image))
-                    for extra in input_batch["env_extras"]
+                    group.create_task(
+                        self.episode(
+                            extra["instance"],
+                            input_batch["sampling_params"],
+                            step,
+                            image,
+                            (group_id, index) if panel else None,
+                        )
+                    )
+                    for index, extra in enumerate(input_batch["env_extras"])
                 ]
         except* InfrastructureError as errors:
             failures.extend(reason(exc) for exc in errors.exceptions)
@@ -254,7 +280,6 @@ class OpenHandsGenerator:
         episodes = [(turns, packet["reward"], elapsed) for turns, packet, elapsed in results]
         rows = flatten(episodes, input_batch["trajectory_ids"])
         if os.environ.get("SWE_TRACE_TIMES") == "1":
-            group_id = uuid.uuid4().hex
             for idx, (_, packet, _) in enumerate(results):
                 packet.update(
                     group_id=group_id,

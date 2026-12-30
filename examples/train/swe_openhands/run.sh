@@ -4,6 +4,13 @@ umask 077
 export LD_PRELOAD="/mnt/data/lcx4/miniforge3/lib/libstdc++.so.6${LD_PRELOAD:+:$LD_PRELOAD}"
 cd "$(dirname "$0")/../../.."
 # Restrict both the startup gate and utilization logging to the assigned quartet.
+if [[ -n ${SWE_PANEL:-} ]]; then
+    if [[ -n ${SWE_SMOKE_CASE:-} || ! -r "$SWE_PANEL" || -z ${RUN_NAME:-} || -z ${SWE_GPU_IDS:-} ]]; then
+        echo 'Provide a readable SWE_PANEL, distinct RUN_NAME and assigned SWE_GPU_IDS without SWE_SMOKE_CASE' >&2
+        exit 2
+    fi
+    export SWE_TRACE_TIMES=1
+fi
 gpu_ids="${SWE_GPU_IDS:-0,1,2,3}"
 if [[ ! $gpu_ids =~ ^[0-9]+(,[0-9]+){3}$ ]] || [[ $(tr ',' '\n' <<< "$gpu_ids" | sort -nu | wc -l) -ne 4 ]]; then
     echo 'SWE_GPU_IDS must contain four distinct GPU indices' >&2
@@ -51,7 +58,10 @@ if [[ ${CHECK_ONLY:-0} != 1 ]]; then
     export EPISODES=128 BUILD_WORKERS=8
     export SWE_IMAGES=$(mktemp -d "$SWE_RUN/images.XXXXXXXX")
     trap 'kill "$monitor" 2>/dev/null || true' EXIT
-    if [[ -n ${SWE_SMOKE_CASE:-} ]]; then
+    if [[ -n ${SWE_PANEL:-} ]]; then
+        export DOCKER_HOST="unix://$PWD/.swe/run/docker.sock" DOCKER_CONFIG="$PWD/.swe/docker-config"
+        CUDA_VISIBLE_DEVICES="" "$AGENT_PYTHON" -B examples/train/swe_openhands/panel.py
+    elif [[ -n ${SWE_SMOKE_CASE:-} ]]; then
         export DOCKER_HOST="unix://$PWD/.swe/run/docker.sock" DOCKER_CONFIG="$PWD/.swe/docker-config"
         CUDA_VISIBLE_DEVICES="" "$AGENT_PYTHON" -B examples/train/swe_openhands/single_case.py
     else
