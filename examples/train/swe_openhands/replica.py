@@ -36,8 +36,24 @@ def memory(devices):
     return {int(i): int(n) for i, n in (r.split(",") for r in text.splitlines())}
 
 
+class ProbeMismatch(RuntimeError):
+    """The current snapshot is not eligible for sampling."""
+
+
 def validate(cfg):
+    from .steady import cutoff
+
     t = cfg.trainer
+    stop = cutoff(os.environ.get("SWE_UNTIL"))
+    if stop is not None:
+        if (
+            stop <= time.time()
+            or t.max_training_steps != 512
+            or t.epochs != 1
+            or t.fully_async.num_parallel_generation_workers != 16
+            or t.ckpt_interval < 1
+        ):
+            raise ValueError("Expected future timezone-aware stop, one epoch, 16 workers and a 512-step ceiling")
     engine = cfg.generator.inference_engine
     if (
         t.strategy != "fsdp"
@@ -48,7 +64,7 @@ def validate(cfg):
         or engine.max_num_seqs != 32
         or t.train_batch_size != 4
         or cfg.generator.n_samples_per_prompt != 8
-        or t.max_training_steps not in (1, 2)
+        or (stop is None and t.max_training_steps not in (1, 2))
         or not os.environ.get("SWE_PANEL")
         or os.environ.get("SWE_SHARED_QUEUE", "0") != "0"
         or t.fully_async.simulate_training
@@ -152,6 +168,8 @@ def connected_view(primary, session):
 
 
 class Replica:
+    held_version = None
+
     def __init__(self, trainer):
         validate(trainer.cfg)
         self.trainer = trainer
@@ -293,7 +311,12 @@ class Replica:
         return ids, logps
 
     async def bind(self, version):
-        if self.version != version or self.primary.weight_version != version or not self.sleeping:
+        if (
+            self.held_version is not None
+            or self.version != version
+            or self.primary.weight_version != version
+            or not self.sleeping
+        ):
             raise RuntimeError("Cannot bind a stale or active replica")
         if self.pending_bind:
             start = time.monotonic()
@@ -311,7 +334,7 @@ class Replica:
                 probe_sha=hashlib.sha256(json.dumps(list(ref)).encode()).hexdigest(),
             )
             if not same or delta > 0.08:
-                raise RuntimeError("Primary and replica probe mismatch")
+                raise ProbeMismatch("Primary and replica probe mismatch")
             self.client._weight_version = version
             self.pending_bind = False
 
@@ -340,9 +363,29 @@ class Replica:
         self.sleeping = False
         self.record("awake", seconds=duration, version=self.version, usage=await self._usage())
 
-    async def refresh(self, version):
-        if not self.sleeping or self.version + 1 != version or self.primary.weight_version != version:
+    def hold(self, version):
+        """Leave the old model asleep across one primary-only update."""
+        if (
+            self.held_version is not None
+            or not self.sleeping
+            or self.version + 1 != version
+            or self.primary.weight_version != version
+        ):
+            raise RuntimeError("Invalid primary-only version transition")
+        self.held_version = version
+        self.record("primary_only", version=version, asleep_version=self.version)
+
+    def check_reload(self, version):
+        expected = self.version + 1
+        if self.held_version is not None:
+            if self.held_version != expected:
+                raise RuntimeError("Unexpected skipped version")
+            expected += 1
+        if not self.sleeping or expected != version or self.primary.weight_version != version:
             raise RuntimeError("Unexpected policy transition")
+
+    async def refresh(self, version):
+        self.check_reload(version)
         t = time.monotonic()
         with tempfile.TemporaryDirectory(prefix="policy-", dir=self.root) as tmp:
             target = Path(tmp) / "snapshot"
@@ -365,6 +408,7 @@ class Replica:
             self.reference = await self._probe(self.client)
             await self.sleep()
             self.version = version
+            self.held_version = None
             self.pending_bind = True
         self.record(
             "refresh", version=version, export_s=export, load_s=transfer, bytes=size, seconds=time.monotonic() - t

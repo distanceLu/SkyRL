@@ -247,3 +247,52 @@ reloads a temporary BF16 snapshot exported under the private run directory,
 sleeps again and must pass the next version check. The export and reload
 are charged to the run. The final publication does not need a replica reload.
 Do not use this experiment for resumed training.
+
+## Sustained wall-clock scheduling experiment
+
+Use the same 24 cached training tasks, selected in a verified SWE_PANEL, as
+a systems workload. The task IDs repeat and the model evolves. Do not use
+the result as a held-out success rate or a fixed-policy comparison.
+
+Set SWE_BORROW=1, SWE_BORROW_KV_GIB=40 and SWE_UNTIL to a future ISO-8601
+timestamp with UTC offset, for example 2026-12-31T10:00:00+08:00. Use a new
+private run directory and set these overrides on the original run.sh.
+
+```bash
+trainer.seed=42 generator.inference_engine.max_num_seqs=32 \
+trainer.fully_async.num_parallel_generation_workers=16 \
+trainer.epochs=1 trainer.max_training_steps=512 trainer.ckpt_interval=1 \
+trainer.resume_mode=none trainer.hf_export_dtype=bfloat16 \
+trainer.policy.optimizer_config.num_warmup_steps=0 \
+trainer.policy.optimizer_config.scheduler=constant_with_warmup
+```
+
+The first 24 dispatches follow the native shuffled panel. The next 255
+blocks use balanced, deterministic permutations with at least 16 positions
+between occurrences of the same task. A new virtual row has a distinct
+index and the reference fix removed. Shared inputs are read in place.
+Compare stream.json with real worker starts. A straggler can still be
+running when its task recurs. Workers and issued requests are different
+units. Each endpoint allows up to 32 sequences.
+
+After one warmup update, each block of nine assigns one primary-only
+control at a precomputed interior position. It omits the replica reload
+and never wakes the old snapshot. The next lending window must refresh
+from a full BF16 export and pass parity before admission. Count elapsed
+time between successive primary publications so each observation includes
+its own preparation and any overlapped work carried over from prior updates.
+The sleeping server context remains resident even in a primary-only window.
+
+The loan controller tests 16 or 32 outstanding primary turns to wake and
+the third or fourth accepted mixed group to recall. Four groups of eight
+are always required to train. A 16-loan Williams schedule balances position
+and predecessors within four consecutive blocks of four lending updates.
+Ignore intervening controls only for the purpose of choosing the loan setting.
+A failed policy probe never admits work. The timed run retries once while eligible, then
+continues on the primary for that window if still unmatched. Count those
+windows and windows with no loan in the assigned condition.
+
+The first successful policy publication at or after SWE_UNTIL ends the
+run through the native stop path, with the regular final checkpoint.
+Allow time for that update and teardown. The dataset size and 512 steps
+are safety limits. Setting no SWE_UNTIL retains the short diagnostic mode.

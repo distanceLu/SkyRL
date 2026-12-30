@@ -56,7 +56,19 @@ class Experiment(BasePPOExp):
             if ids != manifest["tasks"] or len(ids) < self.cfg.trainer.train_batch_size:
                 raise ValueError("Image receipts do not cover this training panel")
             print("SWE panel tasks", len(ids), "manifest", manifest["source_sha256"], flush=True)
-            return select_panel(dataset, ids)
+            dataset = select_panel(dataset, ids)
+            if os.environ.get("SWE_UNTIL"):
+                from .steady import expand
+
+                if self.cfg.data.dataloader.num_workers < 1:
+                    raise ValueError("A sustained stream requires the tested multi-worker loader")
+                return expand(
+                    dataset,
+                    Path(os.environ["SWE_RUN"]),
+                    self.cfg.trainer.seed,
+                    self.cfg.trainer.fully_async.num_parallel_generation_workers,
+                )
+            return dataset
         instance_id = os.environ.get("SWE_SMOKE_CASE")
         if instance_id:
             from .single_case import select_instance
@@ -99,6 +111,8 @@ def launch(cfg):
 if __name__ == "__main__":
     cfg = SkyRLTrainConfig.from_cli_overrides(sys.argv[1:])
     validate_cfg(cfg)
+    if os.environ.get("SWE_UNTIL") and os.environ.get("SWE_BORROW") != "1":
+        raise ValueError("The timed stress run requires SWE_BORROW=1")
     if os.environ.get("SWE_BORROW") == "1":
         from .replica import validate
 

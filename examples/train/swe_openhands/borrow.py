@@ -33,6 +33,7 @@ class LoanRouter:
         self.primary = primary
         self.service = service
         self.capacity = capacity
+        self.wake_after = capacity
         self.live = [0, 0]
         self.served = [0, 0]
         self.last = {}
@@ -114,7 +115,7 @@ class LoanRouter:
         arrival = time.time()
         if self.open and self.primary.weight_version != self.version:
             raise RuntimeError("Unexpected primary version change during borrowing")
-        if self.open and self.waking is None and self.live[0] >= self.capacity:
+        if self.open and self.waking is None and self.live[0] >= self.wake_after:
             self.service.record("trigger", version=self.version, window=self.window, primary_inflight=self.live[0])
             self.waking = asyncio.create_task(self.service.wake())
         if self.open and self.waking is not None:
