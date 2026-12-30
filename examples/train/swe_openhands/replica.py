@@ -89,6 +89,8 @@ def server_command(model, socket_path, kv, seed):
         "--enable-prefix-caching",
         "--enable-chunked-prefill",
         "--enable-sleep-mode",
+        # The standard CLI disables SkyRL's /inference/v1/generate by default.
+        "--enable-scale-out",
         "--logprobs-mode",
         "processed_logprobs",
         "--generation-config",

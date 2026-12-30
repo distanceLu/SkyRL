@@ -101,6 +101,7 @@ class TestLoan(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "6,7")
         cmd = server_command("/model", "/private/test.sock", 40, 42)
         self.assertIn("--uds", cmd)
+        self.assertIn("--enable-scale-out", cmd)
         self.assertNotIn("--port", cmd)
 
     async def test_client_parity(self):
