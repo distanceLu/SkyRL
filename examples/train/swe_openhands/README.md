@@ -106,3 +106,57 @@ Compare time to the fourth mixed group and total wall time per update,
 including initialization, training, weight publication and any checkpoint.
 A three-step run covers only part of the ten-update warmup and cannot
 establish final task quality.
+
+## Verify one cached task
+
+Use the isolated CPU agent environment from this checkout. The Runtime and its
+private Docker daemon should already be running. Select a task from the training
+split and the matching local runtime image. Use fresh output directories under
+your own data disk. Keep runtime.env, logs and image receipts outside Git.
+
+```bash
+set -eu
+umask 077
+source .swe/runtime.env
+export SKYRL_REPO="$PWD" SWE_CASE=iterative__dvc-1651
+export SWE_IMAGE=docker.io/xingyaoww/runtime:oh_v0.25.0_dmwno02kc2qokomj
+export SWE_RUN="$(mktemp -d "$PWD/.swe/runs/control.XXXXXXXX")"
+CUDA_VISIBLE_DEVICES="" PYTHONPATH="$PWD/.swe/legacy:$PWD" UV_CACHE_DIR="$PWD/.swe/agent-cache" \
+  uv run --isolated --project .swe/agent --python 3.12 --frozen \
+  python -B examples/train/swe_openhands/smoke_verifier.py
+```
+
+The two controls use independent containers. A marker-only patch forces test
+execution on unchanged logic. A truly empty patch would bypass verification.
+The known fix is evaluated separately. Both runs must see the expected base
+commit, a parsed report and the required test outcomes.
+
+For a one-update GPU check, set SWE_IMAGE_RECEIPT to a private JSON file with
+instance_id, tag (without the docker.io/ prefix) and the trusted image_id
+(including sha256:). The launcher compares it with the local Docker ID. The
+normal 24-task image preview is disabled only in this mode. Use an unused run
+name and the four GPU IDs allocated to you.
+
+```bash
+export SWE_SMOKE_CASE="$SWE_CASE"
+export SWE_IMAGE_RECEIPT=/path/to/verified-image.json
+export SWE_GPU_IDS=4,5,6,7
+export RUN_NAME="single-case-$(date +%Y%m%d-%H%M%S)"
+SWE_TRAIN_CACHE="$PWD/.swe/locked-cache" bash examples/train/swe_openhands/run.sh
+```
+
+This check selects one prompt from the existing data in memory and clears the
+reference patch. It requests eight independent model rollouts, allows up to two
+epochs to find a mixed reward group, and stops after one optimizer update.
+A uniform group is still filtered. It uses constant learning rate without
+warmup so a single step can move weights. A successful process exit by itself
+does not establish that a mixed group trained. Check batches.jsonl for a
+completed event and optimizer and weight sync times. The diagnostic run does
+not measure model quality or reproduce the full r13 workload.
+
+With SWE_TRACE_TIMES=1, turns.jsonl records per-request timestamps, token
+counts and a digest of generated IDs and logprobs. Match these to episodes.jsonl
+by id. Request round trips include queueing and generation. Gaps between
+requests can include tool execution, serialization and agent work. The scheduled
+step is the version at dispatch and cannot identify every generation's weights.
+The single-case run enables this tracing automatically.

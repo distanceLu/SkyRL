@@ -50,14 +50,26 @@ if [[ ${CHECK_ONLY:-0} != 1 ]]; then
     fi
     export EPISODES=128 BUILD_WORKERS=8
     export SWE_IMAGES=$(mktemp -d "$SWE_RUN/images.XXXXXXXX")
-    CUDA_VISIBLE_DEVICES="" uv run --isolated --project .swe/train --python 3.12 --frozen --extra fsdp examples/train/swe_openhands/preview.py >>"$SWE_RUN/images.log" 2>&1
-    build_swe_images() {
-        CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 PYTHONPATH="$LEGACY_ROOT" exec "$AGENT_PYTHON" -u examples/train/swe_openhands/images.py >>"$SWE_RUN/images.log" 2>&1
-    }
-    echo "Building images in the background while Ray starts. See $SWE_RUN/images.log"
-    build_swe_images &
-    builder=$!
-    trap 'kill "$monitor" "$builder" 2>/dev/null || true' EXIT
+    trap 'kill "$monitor" 2>/dev/null || true' EXIT
+    if [[ -n ${SWE_SMOKE_CASE:-} ]]; then
+        export DOCKER_HOST="unix://$PWD/.swe/run/docker.sock" DOCKER_CONFIG="$PWD/.swe/docker-config"
+        CUDA_VISIBLE_DEVICES="" "$AGENT_PYTHON" -B examples/train/swe_openhands/single_case.py
+    else
+        CUDA_VISIBLE_DEVICES="" uv run --isolated --project .swe/train --python 3.12 --frozen --extra fsdp examples/train/swe_openhands/preview.py >>"$SWE_RUN/images.log" 2>&1
+        build_swe_images() {
+            CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 PYTHONPATH="$LEGACY_ROOT" exec "$AGENT_PYTHON" -u examples/train/swe_openhands/images.py >>"$SWE_RUN/images.log" 2>&1
+        }
+        echo "Building images in the background while Ray starts. See $SWE_RUN/images.log"
+        build_swe_images &
+        builder=$!
+        trap 'kill "$monitor" "$builder" 2>/dev/null || true' EXIT
+    fi
+fi
+if [[ -n ${SWE_SMOKE_CASE:-} ]]; then
+    export EPISODES=8 SWE_TRACE_TIMES=1
+    set -- "$@" trainer.train_batch_size=1 trainer.policy_mini_batch_size=1 \
+        trainer.fully_async.num_parallel_generation_workers=1 trainer.epochs=2 trainer.max_training_steps=1 \
+        trainer.policy.optimizer_config.num_warmup_steps=0 trainer.policy.optimizer_config.scheduler=constant_with_warmup
 fi
 penalty=${REPETITION_PENALTY:-1.0}
 echo "SWE context=append_only repetition_penalty=$penalty prebuild=${SWE_PREBUILD:-0}"
