@@ -168,7 +168,12 @@ class BasePPOExp:
         Returns:
             The trainer.
         """
-        return RayPPOTrainer(
+        trainer_cls = RayPPOTrainer
+        if cfg.trainer.placement.resident_async:
+            from skyrl.train.fully_async_trainer import FullyAsyncRayPPOTrainer
+
+            trainer_cls = FullyAsyncRayPPOTrainer
+        return trainer_cls(
             cfg=cfg,
             tracker=tracker,
             tokenizer=tokenizer,
@@ -240,7 +245,7 @@ class BasePPOExp:
         self._prefill_server_groups = server_setup.prefill_server_groups
         self._decode_server_groups = server_setup.decode_server_groups
 
-        if is_colocated:
+        if is_colocated and not self.cfg.trainer.placement.resident_async:
             # Callers must invoke get_inference_client() from a sync context (no running event loop).
             asyncio.run(client.sleep())
             logger.info("HTTP Inference: Colocated mode - slept inference engines after startup")

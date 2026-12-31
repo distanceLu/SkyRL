@@ -1071,6 +1071,10 @@ class PolicyWorkerBase(Worker):
         self.mesh_rank: MeshRank = None
         self.policy_loss_fn: Callable = PolicyLossRegistry.get(self.cfg.algorithm.policy_loss_type)
 
+    def _policy_micro(self, index, count, experience, **kwargs):
+        """Dispatch one complete microbatch, leaving optimizer boundaries unchanged."""
+        return self._forward_backward_micro(experience, **kwargs)
+
     def forward_backward(
         self,
         data: TrainingInputBatch,
@@ -1112,9 +1116,11 @@ class PolicyWorkerBase(Worker):
         if loss_normalization is None:
             loss_normalization = MinibatchLossNormalization.from_batch(data, dp_group=dp_group)
 
-        for microbatch in microbatch_iterator:
+        for index, microbatch in enumerate(microbatch_iterator):
             experience = BaseBatchIterator.batch_to_experience(microbatch)
-            metrics = self._forward_backward_micro(
+            metrics = self._policy_micro(
+                index,
+                len(microbatch_iterator),
                 experience,
                 loss_fn=loss_fn,
                 loss_fn_config=loss_fn_config,

@@ -17,6 +17,13 @@ if [[ ! $gpu_ids =~ ^[0-9]+(,[0-9]+){3}$ ]] || [[ $(tr ',' '\n' <<< "$gpu_ids" |
     exit 2
 fi
 export CUDA_VISIBLE_DEVICES="$gpu_ids" RAY_ADDRESS=local
+if [[ ${SWE_USE_MPS:-0} == 1 && ${CHECK_ONLY:-0} != 1 ]]; then
+    [[ ${CUDA_MPS_ACTIVE_THREAD_PERCENTAGE:-} == 100 && -d ${CUDA_MPS_PIPE_DIRECTORY:?} ]]
+    # MPS may renumber devices. Preserve the physical UUID mapping in the children.
+    SWE_GPU_UUIDS=$(nvidia-smi -i "$gpu_ids" --query-gpu=uuid --format=csv,noheader | paste -sd, -)
+    [[ $(tr ',' '\n' <<< "$SWE_GPU_UUIDS" | grep -Ec '^GPU-[a-fA-F0-9-]{36}$') == 4 ]]
+    export SWE_GPU_UUIDS CUDA_VISIBLE_DEVICES="$SWE_GPU_UUIDS"
+fi
 if [[ ${CHECK_ONLY:-0} == 1 ]]; then export CUDA_VISIBLE_DEVICES=""; fi
 export RAY_ENABLE_UV_RUN_RUNTIME_ENV=0
 export PATH="/mnt/data/lcx4/miniforge3/envs/why_vllm2/bin:$PATH"

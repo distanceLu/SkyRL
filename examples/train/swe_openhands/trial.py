@@ -14,21 +14,27 @@ def validate_trial(cfg):
     engine = cfg.generator.inference_engine
     placement = (engine.num_engines, engine.tensor_parallel_size, t.placement.policy_num_gpus_per_node)
     static = mode == "static"
+    shared = mode in ("partial", "sync", "resident", "scheduled")
+    synchronous = mode == "sync"
     if (
-        mode not in ("static", "fixed", "demand")
+        (not shared and mode not in ("static", "fixed", "demand"))
         or os.environ.get("SWE_UNTIL")
-        or os.environ.get("SWE_BORROW") != ("0" if mode == "static" else "1")
+        or os.environ.get("SWE_BORROW") != ("1" if mode in ("fixed", "demand") else "0")
         or os.environ.get("SWE_SHARED_QUEUE", "0") != "0"
         or not os.environ.get("SWE_PANEL")
-        or not t.fully_async.sample_full_batch
+        or t.fully_async.sample_full_batch == synchronous
         or not t.algorithm.zero_variance_filter
-        or not t.fully_async.enabled
+        or t.fully_async.enabled == synchronous
+        or (synchronous and t.algorithm.dynamic_sampling.type != "filter")
+        or (mode == "partial" and (t.ckpt_interval > 0 or t.hf_save_interval > 0))
         or t.fully_async.simulate_training
-        or t.placement.colocate_all
+        or t.placement.colocate_all != shared
+        or t.placement.resident_async != (mode in ("resident", "scheduled"))
         or t.fully_async.num_parallel_generation_workers != 16
         or engine.data_parallel_size != 1
-        or engine.max_num_seqs not in ((16, 32, 64) if static else (32,))
-        or (placement != (1, 2, 2) and not (static and placement == (3, 1, 1)))
+        or engine.max_num_seqs not in ((16, 32, 64) if static or shared else (32,))
+        or (shared and placement != (2, 2, 4))
+        or (not shared and placement != (1, 2, 2) and not (static and placement == (3, 1, 1)))
         or cfg.generator.n_samples_per_prompt != 8
         or t.policy_mini_batch_size != 4
         or t.train_batch_size != 4
@@ -41,6 +47,8 @@ def validate_trial(cfg):
 
 def choose(mode, ready, near):
     """Decide before an export. The confirmed group count is the native post-filter queue."""
+    if mode in ("sync", "partial", "resident", "scheduled") and ready >= 0:
+        return 0, 0
     if mode not in ("static", "fixed", "demand") or ready < 0:
         raise ValueError("Unknown mode or negative queue size")
     if mode == "static" or (mode == "demand" and (ready >= 4 or (ready == 3 and near))):

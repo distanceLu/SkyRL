@@ -589,6 +589,35 @@ def validate_optimizer_offload_to_disk_cfg(cfg: SkyRLTrainConfig):
         raise ValueError("optimizer_offload_to_disk requires a local trainer.ckpt_path.")
 
 
+def _validate_resident_async(cfg: SkyRLTrainConfig):
+    train = cfg.trainer
+    if not train.placement.resident_async:
+        return
+    engine = cfg.generator.inference_engine
+    if (
+        not train.placement.colocate_all
+        or not train.fully_async.enabled
+        or train.fully_async.simulate_training
+        or train.strategy != "fsdp"
+        or train.critic.model.path
+        or train.algorithm.use_kl_loss
+        or train.algorithm.use_kl_in_reward
+        or train.update_ref_every_epoch
+        or train.policy.fsdp_config.cpu_offload
+        or train.policy.optimizer_config.offload_after_step
+        or train.policy.model.lora.rank > 0
+        or engine.backend != "vllm"
+        or not engine.run_engines_locally
+        or engine.offload_kv_for_weight_sync
+        or engine.weight_sync_backend != "nccl"
+        or engine.enable_pd
+    ):
+        raise ValueError(
+            "resident_async requires a fully asynchronous colocated FSDP policy, local vLLM, "
+            "weight_sync_backend=nccl (resolved to IPC) and no offload, LoRA, critic or reference model."
+        )
+
+
 def validate_cfg(cfg: SkyRLTrainConfig):
     if cfg.trainer.strategy == "fsdp2":
         import warnings
@@ -600,6 +629,7 @@ def validate_cfg(cfg: SkyRLTrainConfig):
         )
         cfg.trainer.strategy = "fsdp"
 
+    _validate_resident_async(cfg)
     if cfg.trainer.max_training_steps is not None:
         if cfg.trainer.max_training_steps <= 0:
             raise ValueError(f"max_training_steps must be > 0, got {cfg.trainer.max_training_steps}")

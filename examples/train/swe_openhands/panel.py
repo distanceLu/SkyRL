@@ -82,3 +82,8 @@ def trace_stage(root, event, sid, group_id, uid, index, step, packet=None):
 
 if __name__ == "__main__":
     prepare_panel(os.environ["SWE_PANEL"], os.environ["SWE_IMAGES"], os.environ["SWE_RUN"])
+    if os.environ.get("SWE_HOLDOUT"):
+        validation = Path(os.environ["SWE_RUN"]) / "validation"
+        images = validation / "images"
+        images.mkdir(mode=0o700, parents=True)
+        prepare_panel(os.environ["SWE_HOLDOUT"], images, validation)

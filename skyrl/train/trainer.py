@@ -310,6 +310,9 @@ class RayPPOTrainer:
             vllm_metrics_scraper=vllm_metrics_scraper,
         )
 
+    async def _after_training_loop(self) -> None:
+        """Run before colocated engines sleep, after the last synchronous update."""
+
     async def train(self):
         """
         Main training loop for PPO
@@ -635,6 +638,7 @@ class RayPPOTrainer:
             self._profiler_stop()
 
         pbar.close()
+        await self._after_training_loop()
         if self.colocate_all:
             await self.inference_engine_client.sleep()
 
@@ -867,7 +871,7 @@ class RayPPOTrainer:
         critic_num_training_steps = (
             self.total_training_steps * critic_steps_per_train_batch if self.total_training_steps is not None else None
         )
-        if not cfg.trainer.placement.colocate_all:
+        if not cfg.trainer.placement.colocate_all or cfg.trainer.placement.resident_async:
             refs = []
             if ref_model is not None:
                 refs.extend(ref_model.async_init_model(cfg.trainer.ref.model.path))
@@ -929,7 +933,7 @@ class RayPPOTrainer:
         )
 
         # Mark all models as offloaded if colocate_all (they were offloaded above)
-        if self.colocate_all:
+        if self.colocate_all and not cfg.trainer.placement.resident_async:
             self.dispatch.mark_all_offloaded()
 
         logger.info("init policy/ref/critic models done")

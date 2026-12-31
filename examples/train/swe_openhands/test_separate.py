@@ -15,7 +15,7 @@ class SeparateTest(unittest.TestCase):
                 sample_full_batch=True, enabled=True, simulate_training=False, num_parallel_generation_workers=16
             ),
             algorithm=NS(zero_variance_filter=True),
-            placement=NS(colocate_all=False, policy_num_gpus_per_node=ranks),
+            placement=NS(colocate_all=False, resident_async=False, policy_num_gpus_per_node=ranks),
             train_batch_size=4,
             policy_mini_batch_size=4,
             epochs=1,

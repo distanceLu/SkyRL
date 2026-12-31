@@ -331,3 +331,87 @@ For three TP1 engines, set `generator.inference_engine.num_engines=3`,
 `trainer.placement.policy_num_gpus_per_node=1`. Record CPU offload separately.
 These use SkyRL's separate placement and NCCL path with the shared SWE adapter,
 including its reward filtering, loss and version instrumentation.
+
+### Four-GPU time sharing and overlap
+
+All SWE trials use one panel per seed. The generator samples eight episodes per
+task. Four complete mixed-reward groups form an update. The same append-only
+agent, verifier and behavior-logprob loss are used throughout. There is no loan
+replica, file refresh or parity-based routing in these modes. Set
+`SWE_BORROW=0 SWE_SHARED_QUEUE=0`, with the usual panel and a new run name.
+
+| SWE_TRIAL | Trainer | GPU sharing |
+| --- | --- | --- |
+| static | FullyAsyncRayPPOTrainer | Separate GPUs, NCCL |
+| sync | RayPPOTrainer | Synchronous groups, native dynamic sampling filter, engines asleep for training |
+| partial | PartialRolloutRayPPOTrainer with a no-save SWE adapter | In-flight calls paused throughout training, KV moved to host |
+| resident | FullyAsyncRayPPOTrainer | Four FSDP ranks and two live TP2 engines, MPS at 100% |
+| scheduled | Same resident placement | WEAVER Green streams and post-filter group admission |
+
+For the shared placements use `trainer.placement.colocate_all=true`, four
+policy GPUs, two TP2 engines, and the native sticky least-loaded router.
+SkyRL resolves its default `weight_sync_backend=nccl` to CUDA IPC on shared
+devices. For sync, turn off `trainer.fully_async.enabled` and
+`trainer.fully_async.sample_full_batch`, and use
+`trainer.algorithm.dynamic_sampling.type=filter`. The adapter gives OpenHands
+one image per group, preserves input order at the barrier, and records any
+over-target groups that the upstream filter truncates. For partial, the SWE
+subclass allows full-batch filtering only with epoch-end checkpoint and HF
+exports disabled. Unmodified partial rollout rejects this combination by
+default because inference is still active when a filtered epoch runs short.
+
+For the resident runs additionally set `trainer.placement.resident_async=true`,
+`SWE_USE_MPS=1`, the site's existing private MPS pipe and log directory, and
+`CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=100`. Do not reconfigure a shared MPS
+server. The actor and vLLM must fit concurrently. Budget conservatively for
+a full-length sequence even if the nominal token budget is smaller. Use
+`trainer.policy.sequence_parallel_size=2` for the initial memory probe.
+Keep both models and the optimizer resident. Pause in-flight requests only
+through a successful weight publication. On transfer failure, leave the
+generation side paused and fail the run. Generation-version annotations
+cover decoded tokens. Preserved KV can still come from earlier versions.
+
+The scheduled run requires `SWE_WEAVER_PACE` to reference the pinned WEAVER
+`weaver_run/reference_site/rlinf_compact/pace.py` at commit
+`5e6e1bd6f8e40af2f7e4dc19c973aa634b4a5129`. The checked adapter uses
+Torch 2.14's keyword constructor and WEAVER's stream handshake and driver
+query. On H20-3e each client must report 78 SMs. A half-second control loop
+uses actual pending turns and the post-filter queue. During a deficit it can
+send interior policy microbatches to a 56-SM stream. When inference is light
+or ready groups accumulate, it can submit full CUDA graph replays on 48- or
+24-SM streams. New groups can wait at the usual admission boundary. No
+in-flight group is dropped by this controller. The first and last policy
+microbatches, optimizer, publication, and eager prefill use their usual
+streams. Stream widths do not certify disjoint physical SMs across processes.
+Use `decisions.jsonl`, `actor-*.jsonl`, `engine-*.jsonl`, and
+`residency.jsonl` to distinguish decisions from observed launches.
+
+`SWE_AUDIT=1` is for short diagnostics. It compares the two live TP2
+parameter and buffer digests after IPC. In the scheduled diagnostic, the
+first input is replayed at full, full, then restricted width. Fresh gradients
+are compared across the local shards before clipping. Only the last pass
+reaches the optimizer. Exclude diagnostic runs from speed comparisons.
+
+### Held-out evaluation
+
+If `SWE_HOLDOUT` points to a verified task list with the same image-receipt
+format, check the 23-task validation split against the training panel. Run
+one greedy episode per task on a fixed TP2 server per task after the last
+publication with the KV cache cleared. Keep the final policy fixed and
+require that every response is tagged with its version. Only the grader
+sees the test patch and test names. Never pass the reference solution to
+the episode. The grader checks the entire output file against the
+sandbox digest. Terminal scrollback can lose the beginning of long logs.
+
+Read results in the run's `validation/` directory. Infrastructure failures
+are retried separately from solved/unsolved judgments. Report unscored
+tasks explicitly. Include their uncertainty in comparisons and retain
+image manifests, testbed revisions and independent control outcomes outside
+Git. The update wall clock ends before validation.
+
+For scheduled runs, SWE_CONTROL defaults to both directions and admission
+(`both`). Use `compute` for the same two stream controls without admission,
+`gate` for admission alone, or `actor` and `engine` for one direction alone.
+A gate still held at the end of training opens on the new policy step. The
+update and publication path is unchanged. An individual width is a request
+to a CUDA stream and does not assert GPU-wide isolation.

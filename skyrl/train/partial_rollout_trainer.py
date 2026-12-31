@@ -98,6 +98,10 @@ class PartialRolloutRayPPOTrainer(FullyAsyncRayPPOTrainer):
             max_staleness_steps=self.max_staleness_steps,
         )
 
+    def _can_discard_filtered_tail(self) -> bool:
+        """An adapter without epoch-end saves can opt into the full-batch filter."""
+        return False
+
     def _holds_slot_until_trained(self) -> bool:
         return self.mini_batch_size * (self.max_staleness_steps + 1) <= self.num_parallel_generation_workers
 
@@ -116,7 +120,7 @@ class PartialRolloutRayPPOTrainer(FullyAsyncRayPPOTrainer):
             "the end of an epoch loads the reference model while the inference engines are awake and hold "
             "the GPU memory."
         )
-        assert not self.sample_full_batch, (
+        assert not self.sample_full_batch or self._can_discard_filtered_tail(), (
             "PartialRolloutRayPPOTrainer does not support trainer.fully_async.sample_full_batch=true. When an "
             "epoch runs out of prompts mid mini-batch, the loop saves the end-of-epoch checkpoint with no "
             "training step before it, so the inference engines are awake and hold the GPU memory."

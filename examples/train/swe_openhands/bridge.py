@@ -34,7 +34,7 @@ def flatten(episodes, ids):
         history = list(initial)
         mask, logprobs = [], []
         unmerged = 0
-        for prompt, response, logs, reason in turns:
+        for prompt, response, logs, stop_reason in turns:
             if not response or len(response) != len(logs) or len(prompt) + len(response) > 32768:
                 raise ValueError("Invalid turn length or missing behavior logprobs")
             if prompt[: len(history)] != history:
@@ -50,7 +50,7 @@ def flatten(episodes, ids):
             mask,
             logprobs,
             tid,
-            reason,
+            stop_reason,
             float(reward),
             duration,
             len(turns),
@@ -78,7 +78,7 @@ def action_text(text, thinking, truncated):
 
 
 class OpenHandsGenerator:
-    def __init__(self, client, model, *, thinking=False, response_limit=1536):
+    def __init__(self, client, model, *, thinking=False, response_limit=1536, validation=False):
         self.thinking = thinking
         self.response_limit = response_limit
         self.client, self.model = client, model
@@ -86,7 +86,10 @@ class OpenHandsGenerator:
         if limit < 1:
             raise ValueError("EPISODES must be positive")
         self.slots = asyncio.Semaphore(limit)
+        self.validation = validation
         self.directory = Path(os.environ["SWE_RUN"])
+        if validation:
+            self.directory = self.directory / "validation"
         self.directory.mkdir(parents=True, exist_ok=True)
 
     async def episode(self, instance, params, version, image, trace=None):
@@ -133,6 +136,7 @@ class OpenHandsGenerator:
                     SWE_RESPONSE_LIMIT=str(self.response_limit),
                     SWE_IMAGE=image,
                     SWE_STRICT_VERIFY="1",
+                    SWE_VALIDATING=str(int(self.validation)),
                     SWE_EPISODE_V2="1",
                     OPENBLAS_NUM_THREADS="1",
                     MKL_NUM_THREADS="1",
@@ -238,9 +242,8 @@ class OpenHandsGenerator:
                             await proc.wait()
 
     async def generate(self, input_batch):
-        from skyrl.train.generators.utils import get_rollout_metrics
-
         from skyrl.train.fully_async_trainer import SkipGenerationGroup
+        from skyrl.train.generators.utils import get_rollout_metrics
 
         uid = input_batch["env_extras"][0]["instance"]["instance_id"]
         step = input_batch["batch_metadata"].global_step

@@ -86,10 +86,30 @@ async def evaluate(group, result):
             await asyncio.sleep(2**attempt)
 
 
+def holdout_views(row):
+    """Reveal test names and the test patch only to the grading phase."""
+    grader = dict(row, patch="")
+    for key in ("FAIL_TO_PASS", "PASS_TO_PASS"):
+        if isinstance(grader[key], str):
+            grader[key] = json.loads(grader[key])
+        if not isinstance(grader[key], list):
+            raise ValueError("Expected a list of test names")
+    agent = dict(grader, hints_text="", test_patch="", FAIL_TO_PASS=[], PASS_TO_PASS=[])
+    return agent, grader
+
+
+def evidence(report, validation):
+    if not isinstance(report.get("resolved"), bool):
+        return False
+    if validation:
+        return bool(report.get("patch_successfully_applied") and report.get("tests_status"))
+    return True
+
+
 async def run():
     from transformers import AutoTokenizer
-    from verl.workers.agentic.codeact import CodeActAgentGroup
     from verl.workers.agentic import codeact
+    from verl.workers.agentic.codeact import CodeActAgentGroup
 
     if os.environ.get("SWE_RUN"):
         isolate_session_store(codeact, os.environ["SWE_RUN"])
@@ -108,6 +128,7 @@ async def run():
 
         complete = utils.complete_runtime
         utils.complete_runtime = lambda runtime, instance: complete(CompletionRuntime(runtime), instance)
+    validation = os.environ.get("SWE_VALIDATING") == "1"
     report_ok = False
     if strict:
         # v0 catches even report parsing exceptions and sets resolved=False.
@@ -116,7 +137,7 @@ async def run():
         def checked_report(*args, **kwargs):
             nonlocal report_ok
             report = original_report(*args, **kwargs)
-            report_ok = isinstance(report[uid]["resolved"], bool)
+            report_ok = evidence(report[uid], validation)
             return report
 
         codeact.get_eval_report = checked_report
@@ -130,6 +151,8 @@ async def run():
     codeact.get_default_sandbox_config_for_eval = cached_sandbox
 
     instance = json.loads(sys.stdin.readline())
+    if validation:
+        instance, grader = holdout_views(instance)
     uid = instance["instance_id"]
     thinking = os.environ.get("SWE_THINKING") == "1"
     response_limit = int(os.environ.get("SWE_RESPONSE_LIMIT", "1536"))
@@ -151,6 +174,16 @@ async def run():
         ready = time.monotonic()
         result = await group._run_agent(0, 0, 0)
         acted = time.monotonic()
+        if validation:
+            from verifier_log import VerifierRuntime
+
+            group.batch[0].non_tensor_batch["instance"] = grader
+            original_eval = group._apply_patch_and_evaluate
+
+            def grade(runtime, *args, **kwargs):
+                return original_eval(VerifierRuntime(runtime), *args, **kwargs)
+
+            group._apply_patch_and_evaluate = grade
         group.results[uid] = {0: result}
         if (result.get("git_patch") or "").strip():
             if revised:

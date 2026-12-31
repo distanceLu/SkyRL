@@ -5,22 +5,39 @@ import time
 import ray
 
 from skyrl.backends.skyrl_train.inference_servers.utils import resolve_policy_model_name
+from skyrl.backends.skyrl_train.utils.off_policy_correction_utils import (
+    off_policy_correction_enabled,
+)
+from skyrl.backends.skyrl_train.utils.ppo_utils import PolicyLossRegistry
 from skyrl.train.config import SkyRLTrainConfig
 from skyrl.train.entrypoints.main_base import BasePPOExp, validate_cfg
 from skyrl.train.fully_async_trainer import FullyAsyncRayPPOTrainer
+from skyrl.train.partial_rollout_trainer import PartialRolloutRayPPOTrainer
+from skyrl.train.trainer import RayPPOTrainer
 from skyrl.train.utils import initialize_ray
+
 from .batch_metrics import BatchMetricsMixin
 from .borrow_mixin import BorrowMixin
-from .trial import TrialMixin, validate_trial
 from .bridge import OpenHandsGenerator, SaveTimer
 from .ppo_clip import LOSS_NAME, rollout_dual_clip
-from skyrl.backends.skyrl_train.utils.ppo_utils import PolicyLossRegistry
-from skyrl.backends.skyrl_train.utils.off_policy_correction_utils import off_policy_correction_enabled
+from .sync_groups import SyncGroups
+from .trial import TrialMixin, validate_trial
 
 PolicyLossRegistry.register(LOSS_NAME, rollout_dual_clip)
 
 
-class TimedTrainer(TrialMixin, BorrowMixin, BatchMetricsMixin, FullyAsyncRayPPOTrainer):
+class SwePolicy:
+    async def _after_training_loop(self):
+        if os.environ.get("SWE_AUDIT") == "1" and self.cfg.trainer.placement.resident_async:
+            from .residency import compare_idle
+
+            await compare_idle(self)
+        if os.environ.get("SWE_HOLDOUT"):
+            from .holdout import evaluate
+
+            await evaluate(self)
+        await super()._after_training_loop()
+
     def _skip_policy_forward(self, training_input):
         algo = self.cfg.trainer.algorithm
         if algo.policy_loss_type != LOSS_NAME:
@@ -44,13 +61,76 @@ class TimedTrainer(TrialMixin, BorrowMixin, BatchMetricsMixin, FullyAsyncRayPPOT
             self.timer.mark(time.monotonic())
 
 
+class TimedTrainer(SwePolicy, TrialMixin, BorrowMixin, BatchMetricsMixin, FullyAsyncRayPPOTrainer):
+    pass
+
+
+class SwePartialTrainer(SwePolicy, TrialMixin, BorrowMixin, BatchMetricsMixin, PartialRolloutRayPPOTrainer):
+    def _can_discard_filtered_tail(self):
+        t = self.cfg.trainer
+        return t.ckpt_interval <= 0 and t.hf_save_interval <= 0 and not t.update_ref_every_epoch
+
+
+class SweSyncTrainer(SwePolicy, SyncGroups, TrialMixin, BatchMetricsMixin, RayPPOTrainer):
+    pass
+
+
+class JointTrainer(TimedTrainer):
+    def build_models(self, PolicyWorker, CriticWorker, RefWorker):
+        from .joint_policy import JointWorker
+
+        return super().build_models(JointWorker, CriticWorker, RefWorker)
+
+
+class ScheduledTrainer(JointTrainer):
+    def _build_admission_controller(self):
+        from .schedule import Admission
+
+        return Admission(self.num_parallel_generation_workers, self.mini_batch_size, self.max_staleness_steps)
+
+    def _fire(self, event_name, **fields):
+        if event_name == "on_log" and "trainer/global_step" in fields["logs"]:
+            logs = fields["logs"]
+            self.previous_receipt = {
+                k: float(logs.get(k, 0)) for k in ("async/staleness_mean", "policy/loss_metrics/clip_ratio")
+            }
+        return super()._fire(event_name, **fields)
+
+    async def _run_training(self, training_input):
+        from pathlib import Path
+
+        from .schedule import Controller
+
+        ie = self.cfg.generator.inference_engine
+        loop = Controller(Path(os.environ["SWE_RUN"]), self, ie.num_engines * ie.max_num_seqs)
+        await loop.start()
+        publishing = False
+        try:
+            result = await super()._run_training(training_input)
+            publishing = True
+            return result
+        finally:
+            await loop.stop(publishing=publishing)
+
+
+def swe_trainer(cfg):
+    if not cfg.trainer.fully_async.enabled:
+        return SweSyncTrainer
+    if cfg.trainer.placement.colocate_all and not cfg.trainer.placement.resident_async:
+        return SwePartialTrainer
+    if cfg.trainer.placement.resident_async:
+        return ScheduledTrainer if os.environ.get("SWE_TRIAL") == "scheduled" else JointTrainer
+    return TimedTrainer
+
+
 class Experiment(BasePPOExp):
     def get_train_dataset(self):
         dataset = super().get_train_dataset()
         if os.environ.get("SWE_PANEL"):
-            from .panel import load_panel, select_panel
             import json
             from pathlib import Path
+
+            from .panel import load_panel, select_panel
 
             ids = load_panel(os.environ["SWE_PANEL"])
             manifest = json.loads((Path(os.environ["SWE_RUN"]) / "panel.json").read_bytes())
@@ -109,7 +189,7 @@ class Experiment(BasePPOExp):
         )
 
     def get_trainer(self, **kwargs):
-        return TimedTrainer(**kwargs)
+        return swe_trainer(kwargs["cfg"])(**kwargs)
 
 
 @ray.remote(num_cpus=1)
@@ -121,6 +201,12 @@ if __name__ == "__main__":
     cfg = SkyRLTrainConfig.from_cli_overrides(sys.argv[1:])
     validate_cfg(cfg)
     validate_trial(cfg)
+    if cfg.trainer.placement.resident_async:
+        if os.environ.get("SWE_TRIAL") not in ("resident", "scheduled") or os.environ.get("SWE_USE_MPS") != "1":
+            raise ValueError("Resident SWE requires a resident or scheduled MPS trial")
+        cfg.generator.inference_engine.engine_init_kwargs["worker_extension_cls"] = (
+            "examples.train.swe_openhands.swe_worker.SweWorkerExtension"
+        )
     if os.environ.get("SWE_UNTIL") and os.environ.get("SWE_BORROW") != "1":
         raise ValueError("The timed stress run requires SWE_BORROW=1")
     if os.environ.get("SWE_BORROW") == "1":
@@ -150,8 +236,13 @@ if __name__ == "__main__":
         flush=True,
     )
     if os.environ.get("CHECK_ONLY") == "1":
-        from skyrl.backends.skyrl_train.inference_servers.engine_utils import get_vllm_sampling_params
-        from skyrl.backends.skyrl_train.inference_servers.utils import build_router_args, build_vllm_cli_args
+        from skyrl.backends.skyrl_train.inference_servers.engine_utils import (
+            get_vllm_sampling_params,
+        )
+        from skyrl.backends.skyrl_train.inference_servers.utils import (
+            build_router_args,
+            build_vllm_cli_args,
+        )
 
         router = build_router_args(
             cfg.generator.inference_engine,

@@ -1008,6 +1008,11 @@ class PlacementConfig(BaseConfig):
 
     colocate_all: bool = True
     """When True, training and inference share the same GPUs."""
+    resident_async: bool = False
+    """Run a fully asynchronous FSDP policy alongside resident vLLM engines.
+    Requires colocate_all, full-weight IPC, no critic, no reference policy and no
+    state offload. Budget GPU memory for both workloads including backward peaks.
+    Generation pauses only for publication and resumes after a complete transfer."""
     colocate_policy_ref: bool = True
     """When colocate_all is False, True (default) still colocates policy and ref
     on the same GPUs (one shared placement group). Set this item to False to place

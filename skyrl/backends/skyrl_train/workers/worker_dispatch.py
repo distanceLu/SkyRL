@@ -47,8 +47,10 @@ class WorkerDispatch:
     """
     Unified dispatch layer that manages all actor groups (policy, critic, ref).
 
-    Handles automatic offload/onload when colocate_all=True.
+    Handles automatic offload/onload when colocated models time-share devices.
     """
+
+    resident_async = False
 
     def __init__(
         self,
@@ -60,6 +62,7 @@ class WorkerDispatch:
     ):
         self.cfg = cfg
         self.colocate_all = cfg.trainer.placement.colocate_all
+        self.resident_async = cfg.trainer.placement.resident_async
         self.colocate_policy_ref = cfg.trainer.placement.colocate_policy_ref
 
         # Inference engine client for weight sync (optional)
@@ -165,6 +168,8 @@ class WorkerDispatch:
 
     def _should_manage_offload(self, model: str) -> bool:
         """Check if we need to manage offload for this model."""
+        if self.resident_async:
+            return False
         if self.colocate_all:
             return True
         if self.colocate_policy_ref and model in ("policy", "ref"):
@@ -837,7 +842,7 @@ class WorkerDispatch:
 
     async def _prepare_for_weight_sync(self, adapter_only_sync: bool = False) -> None:
         """Prepare colocated trainer/engine residency for sampler weight sync."""
-        if not self.colocate_all:
+        if not self.colocate_all or self.resident_async:
             return
 
         if adapter_only_sync:
@@ -872,7 +877,7 @@ class WorkerDispatch:
 
     def _finish_weight_sync(self, adapter_only_sync: bool = False) -> None:
         """Offload policy weights and conditionally offload optimizer state."""
-        if not self.colocate_all or adapter_only_sync:
+        if not self.colocate_all or self.resident_async or adapter_only_sync:
             return
         self._offload(
             "policy",
@@ -973,7 +978,13 @@ class WorkerDispatch:
         # Make the requested adapter live on every worker before broadcasting
         # — otherwise we'd export some other tenant's LoRA weights to vLLM.
         self.ensure_active_adapter("policy", model_id, require_model_resident=not adapter_only_sync)
-        if self._engines_hold_frozen_requests():
+        if self.resident_async:
+            # Keep the allocator and both models live. A failed transfer leaves
+            # generation paused, so no request observes a partial weight set.
+            await self._inference_engine_client.pause_generation()
+            await _broadcast_and_finish()
+            await self._inference_engine_client.resume_generation()
+        elif self._engines_hold_frozen_requests():
             # The partial-rollout trainer froze the in-flight requests and slept the allocator
             # (`sleep_with_frozen_requests`). Wake the allocator directly, so the scheduler stays
             # paused until the KV cache is back. If the transfer fails, keep the engines asleep and
