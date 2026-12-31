@@ -127,7 +127,7 @@ async def before_resume(client):
             "timeout": 180,
         },
     )
-    copies = list(results.values())
+    copies = [r.get("body") or {} for r in results.values() if r.get("status") == 200]
     if len(copies) != 2 or any(len(x.get("results", [])) != 2 for x in copies):
         raise RuntimeError("Missing TP workers")
     hashes = check_replicas(copies) if audit else None
