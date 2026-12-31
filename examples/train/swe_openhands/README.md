@@ -320,3 +320,14 @@ while paused before resume. The independent secondary tags its own model
 after loading both shards. versions.jsonl joins by session and the response
 digest, and uses half-open offsets. KV reuse remains a separate setting.
 trial.jsonl records queue decisions. Keep raw training artifacts private.
+
+### Four-GPU separate controls
+
+For a fixed-length panel run, set `SWE_TRIAL=static SWE_BORROW=0 SWE_SHARED_QUEUE=0`.
+Use the continuous stream settings above. With a single TP2 engine and two policy
+GPUs, vary `generator.inference_engine.max_num_seqs` across 16, 32 and 64.
+For three TP1 engines, set `generator.inference_engine.num_engines=3`,
+`generator.inference_engine.tensor_parallel_size=1` and
+`trainer.placement.policy_num_gpus_per_node=1`. Record CPU offload separately.
+These use SkyRL's separate placement and NCCL path with the shared SWE adapter,
+including its reward filtering, loss and version instrumentation.

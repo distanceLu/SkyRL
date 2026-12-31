@@ -11,6 +11,9 @@ def validate_trial(cfg):
         return
     t = cfg.trainer
     mode = os.environ["SWE_TRIAL"]
+    engine = cfg.generator.inference_engine
+    placement = (engine.num_engines, engine.tensor_parallel_size, t.placement.policy_num_gpus_per_node)
+    static = mode == "static"
     if (
         mode not in ("static", "fixed", "demand")
         or os.environ.get("SWE_UNTIL")
@@ -23,15 +26,17 @@ def validate_trial(cfg):
         or t.fully_async.simulate_training
         or t.placement.colocate_all
         or t.fully_async.num_parallel_generation_workers != 16
-        or cfg.generator.inference_engine.max_num_seqs != 32
+        or engine.data_parallel_size != 1
+        or engine.max_num_seqs not in ((16, 32, 64) if static else (32,))
+        or (placement != (1, 2, 2) and not (static and placement == (3, 1, 1)))
         or cfg.generator.n_samples_per_prompt != 8
-        or cfg.generator.inference_engine.tensor_parallel_size != 2
+        or t.policy_mini_batch_size != 4
         or t.train_batch_size != 4
         or t.epochs != 1
         or not 1 <= t.max_training_steps <= 512
         or str(t.resume_mode).lower() not in ("none", "resumemode.none")
     ):
-        raise ValueError("Independent trials require a fresh 4x8 stream, 16 workers and separate TP2 placement")
+        raise ValueError("Independent trials require a fresh 4x8 stream, 16 workers and a supported four-GPU placement")
 
 
 def choose(mode, ready, near):
