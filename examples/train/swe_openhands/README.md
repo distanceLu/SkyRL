@@ -296,3 +296,27 @@ The first successful policy publication at or after SWE_UNTIL ends the
 run through the native stop path, with the regular final checkpoint.
 Allow time for that update and teardown. The dataset size and 512 steps
 are safety limits. Setting no SWE_UNTIL retains the short diagnostic mode.
+
+## Independent SWE scheduling trials
+
+Set SWE_TRIAL to static, fixed or demand, use the same SWE_PANEL and a fresh
+run directory for every arm and seed, and leave SWE_UNTIL unset. Use
+SWE_BORROW=0 for static and 1 for the other two arms. The independent stream
+uses the same shuffle and spacing as the sustained trial. Required overrides
+include 16 generation workers, one epoch, 32 slots, a fresh start, a finite
+step count and bfloat16 weight export. Use identical optimizer and checkpoint
+settings on all arms.
+
+Fixed uses a threshold of 16 and returns on group four. Demand reads the
+post-filter queue on publication. It skips reload with a full queue, or
+with three ready groups plus a live mixed group at seven terminals. It
+also recalls on group three when the fourth is buffered or near. This is
+a heuristic, not an estimate of causal benefit. Consecutive holds never
+relabel a snapshot. The next full refresh must catch up to the current
+primary and pass the unchanged parity guard before serving.
+
+The primary records vLLM version spans on the raw endpoint. It tags weights
+while paused before resume. The independent secondary tags its own model
+after loading both shards. versions.jsonl joins by session and the response
+digest, and uses half-open offsets. KV reuse remains a separate setting.
+trial.jsonl records queue decisions. Keep raw training artifacts private.

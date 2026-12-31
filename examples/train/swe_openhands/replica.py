@@ -64,7 +64,7 @@ def validate(cfg):
         or engine.max_num_seqs != 32
         or t.train_batch_size != 4
         or cfg.generator.n_samples_per_prompt != 8
-        or (stop is None and t.max_training_steps not in (1, 2))
+        or (stop is None and not os.environ.get("SWE_TRIAL") and t.max_training_steps not in (1, 2))
         or not os.environ.get("SWE_PANEL")
         or os.environ.get("SWE_SHARED_QUEUE", "0") != "0"
         or t.fully_async.simulate_training
@@ -162,7 +162,13 @@ def connected_view(primary, session):
 
     view = copy(primary)
     view.proxy_url = "http://localhost"
-    view._generate_client = RemoteGenerateClient(proxy_url=view.proxy_url)
+    if os.environ.get("SWE_TRIAL"):
+        from .tagged import TaggedGenerateClient
+
+        view._generate_client = TaggedGenerateClient(proxy_url=view.proxy_url)
+        view._generate_client.role = 1
+    else:
+        view._generate_client = RemoteGenerateClient(proxy_url=view.proxy_url)
     view._generate_client._sessions[asyncio.get_running_loop()] = session
     return view
 
@@ -277,6 +283,8 @@ class Replica:
         cold = time.monotonic() - self.started
         exposed = time.monotonic() - t
         self.client = connected_view(self.primary, self.session)
+        if os.environ.get("SWE_TRIAL"):
+            await self._http("POST", "/update_weight_version", dict(new_version="1"))
         self.monitor = asyncio.create_task(self._monitor())
         self.record("ready", cold_s=cold, health_wait_s=exposed, usage=await self._usage())
         self.reference = await self._probe(self.client)
@@ -364,13 +372,9 @@ class Replica:
         self.record("awake", seconds=duration, version=self.version, usage=await self._usage())
 
     def hold(self, version):
-        """Leave the old model asleep across one primary-only update."""
-        if (
-            self.held_version is not None
-            or not self.sleeping
-            or self.version + 1 != version
-            or self.primary.weight_version != version
-        ):
+        """Advance the acknowledged version; never relabel the loaded snapshot."""
+        last = self.version if self.held_version is None else self.held_version
+        if not self.sleeping or last < self.version or last + 1 != version or self.primary.weight_version != version:
             raise RuntimeError("Invalid primary-only version transition")
         self.held_version = version
         self.record("primary_only", version=version, asleep_version=self.version)
@@ -378,9 +382,9 @@ class Replica:
     def check_reload(self, version):
         expected = self.version + 1
         if self.held_version is not None:
-            if self.held_version != expected:
+            if self.held_version < expected:
                 raise RuntimeError("Unexpected skipped version")
-            expected += 1
+            expected = self.held_version + 1
         if not self.sleeping or expected != version or self.primary.weight_version != version:
             raise RuntimeError("Unexpected policy transition")
 
@@ -405,6 +409,8 @@ class Replica:
             if len(response.get("results", [])) != 2:
                 raise RuntimeError("Reload did not finish on both shards")
             transfer = time.monotonic() - send
+            if os.environ.get("SWE_TRIAL"):
+                await self._http("POST", "/update_weight_version", dict(new_version=str(version)))
             self.reference = await self._probe(self.client)
             await self.sleep()
             self.version = version

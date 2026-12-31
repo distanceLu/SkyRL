@@ -11,6 +11,7 @@ from skyrl.train.fully_async_trainer import FullyAsyncRayPPOTrainer
 from skyrl.train.utils import initialize_ray
 from .batch_metrics import BatchMetricsMixin
 from .borrow_mixin import BorrowMixin
+from .trial import TrialMixin, validate_trial
 from .bridge import OpenHandsGenerator, SaveTimer
 from .ppo_clip import LOSS_NAME, rollout_dual_clip
 from skyrl.backends.skyrl_train.utils.ppo_utils import PolicyLossRegistry
@@ -19,7 +20,7 @@ from skyrl.backends.skyrl_train.utils.off_policy_correction_utils import off_pol
 PolicyLossRegistry.register(LOSS_NAME, rollout_dual_clip)
 
 
-class TimedTrainer(BorrowMixin, BatchMetricsMixin, FullyAsyncRayPPOTrainer):
+class TimedTrainer(TrialMixin, BorrowMixin, BatchMetricsMixin, FullyAsyncRayPPOTrainer):
     def _skip_policy_forward(self, training_input):
         algo = self.cfg.trainer.algorithm
         if algo.policy_loss_type != LOSS_NAME:
@@ -57,7 +58,7 @@ class Experiment(BasePPOExp):
                 raise ValueError("Image receipts do not cover this training panel")
             print("SWE panel tasks", len(ids), "manifest", manifest["source_sha256"], flush=True)
             dataset = select_panel(dataset, ids)
-            if os.environ.get("SWE_UNTIL"):
+            if os.environ.get("SWE_UNTIL") or os.environ.get("SWE_TRIAL"):
                 from .steady import expand
 
                 if self.cfg.data.dataloader.num_workers < 1:
@@ -75,6 +76,14 @@ class Experiment(BasePPOExp):
 
             return select_instance(dataset, instance_id)
         return dataset
+
+    def get_inference_client(self):
+        client = super().get_inference_client()
+        if os.environ.get("SWE_TRIAL"):
+            from .tagged import tag_client
+
+            return tag_client(client)
+        return client
 
     def get_generator(self, cfg, tokenizer, inference_engine_client):
         from .swe_tb import publish_engines
@@ -111,6 +120,7 @@ def launch(cfg):
 if __name__ == "__main__":
     cfg = SkyRLTrainConfig.from_cli_overrides(sys.argv[1:])
     validate_cfg(cfg)
+    validate_trial(cfg)
     if os.environ.get("SWE_UNTIL") and os.environ.get("SWE_BORROW") != "1":
         raise ValueError("The timed stress run requires SWE_BORROW=1")
     if os.environ.get("SWE_BORROW") == "1":

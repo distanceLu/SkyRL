@@ -15,6 +15,7 @@ class BorrowMixin:
     loan = None
     replica = None
     stop_at = None
+    trial = None
     release_group = 3
 
     def build_models(self, *args, **kwargs):
@@ -62,7 +63,7 @@ class BorrowMixin:
                     self.loan.recall("late_activation")
                 break
             except ProbeMismatch:
-                if self.stop_at is None or self.loan.open or not self.replica.sleeping:
+                if (self.stop_at is None and not self.trial) or self.loan.open or not self.replica.sleeping:
                     raise
                 # A failed parity check never grants a loan. Keep the primary
                 # operational if the second check also fails under batching.
@@ -82,6 +83,15 @@ class BorrowMixin:
                 wake_after=self.loan.wake_after,
                 release_group=self.release_group,
                 stop_at=self.stop_at,
+            )
+        if self.trial:
+            self.loan.wake_after, self.release_group = self.plan
+            self.replica.record(
+                "policy",
+                step=self.global_step,
+                wake_after=self.loan.wake_after,
+                release_group=self.release_group,
+                trial=self.trial,
             )
         self.replica.record("wait_begin", step=self.global_step)
         self.late = False
@@ -128,7 +138,9 @@ class BorrowMixin:
                 self.replica.record("deadline", step=self.global_step, stop_at=self.stop_at)
                 return
             if self.global_step < self.cfg.trainer.max_training_steps:
-                if self.stop_at is not None and window(next_version, self.cfg.trainer.seed) == (0, 0):
+                if (self.trial and self.plan_next(next_version)) or (
+                    self.stop_at is not None and window(next_version, self.cfg.trainer.seed) == (0, 0)
+                ):
                     self.replica.hold(next_version)
                     return
                 t = time.monotonic()
