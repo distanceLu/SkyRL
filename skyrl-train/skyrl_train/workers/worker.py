@@ -899,6 +899,15 @@ class PolicyWorkerBase(Worker):
                 "final_loss": loss.item(),
                 "policy_loss": policy_loss.item(),
                 "policy_entropy": entropy.item(),
+                "approx_kl_old_new": masked_mean(
+                    compute_approx_kl(
+                        old_action_log_probs.detach().float(),
+                        action_log_probs.detach().float(),
+                        loss_mask=loss_mask,
+                        kl_estimator_type="k3",
+                    ),
+                    loss_mask,
+                ).item(),
                 "response_length": num_actions,
                 "policy_lr": self.scheduler.get_last_lr()[0],
                 "loss_fn_outputs": loss_fn_outputs,
